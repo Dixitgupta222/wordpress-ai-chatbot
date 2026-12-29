@@ -97,6 +97,44 @@ class EmbeddingServiceTests(unittest.TestCase):
                 with self.assertRaises(OllamaEmbeddingError):
                     generate_embedding("some text")
 
+    @patch("app.services.embedding_service.urlopen")
+    def test_rejects_nan_embedding_value(self, mocked_urlopen: Mock) -> None:
+        invalid_vector = self.vector.copy()
+        invalid_vector[0] = float("nan")
+        mocked_urlopen.return_value = make_response({"embeddings": [invalid_vector]})
+
+        with self.assertRaisesRegex(OllamaEmbeddingError, "invalid numeric values"):
+            generate_embedding("some text")
+
+    @patch("app.services.embedding_service.urlopen")
+    def test_rejects_positive_and_negative_infinity(self, mocked_urlopen: Mock) -> None:
+        for invalid_value in (float("inf"), float("-inf")):
+            with self.subTest(value=invalid_value):
+                invalid_vector = self.vector.copy()
+                invalid_vector[0] = invalid_value
+                mocked_urlopen.return_value = make_response({"embeddings": [invalid_vector]})
+
+                with self.assertRaisesRegex(OllamaEmbeddingError, "invalid numeric values"):
+                    generate_embedding("some text")
+
+    @patch("app.services.embedding_service.urlopen")
+    def test_rejects_boolean_embedding_value(self, mocked_urlopen: Mock) -> None:
+        invalid_vector = self.vector.copy()
+        invalid_vector[0] = True
+        mocked_urlopen.return_value = make_response({"embeddings": [invalid_vector]})
+
+        with self.assertRaisesRegex(OllamaEmbeddingError, "invalid numeric values"):
+            generate_embedding("some text")
+
+    @patch("app.services.embedding_service.urlopen")
+    def test_rejects_non_string_input_without_http_call(self, mocked_urlopen: Mock) -> None:
+        for text in (None, 123):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    generate_embedding(text)
+
+        mocked_urlopen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from fastapi import FastAPI, HTTPException
 
 from app.core.config import settings
+from app.routes.knowledge import router as knowledge_router
 from app.schemas.chat import ChatRequest
 from app.services.chat_service import OllamaUnavailableError, generate_reply
 
@@ -11,6 +12,7 @@ app = FastAPI(
     description="Backend service for the WordPress AI Chatbot plugin.",
     debug=settings.debug,
 )
+app.include_router(knowledge_router)
 
 
 @app.get("/health")

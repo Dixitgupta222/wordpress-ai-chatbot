@@ -64,6 +64,21 @@ class KnowledgeDocumentRepository:
         )
         return self.session.scalar(statement)
 
+    def get_by_source_for_update(
+        self, source_type: str, source_identifier: str
+    ) -> KnowledgeDocument | None:
+        """Return and lock a matching document until the transaction ends."""
+        statement = (
+            select(KnowledgeDocument)
+            .where(
+                KnowledgeDocument.source_type == source_type,
+                KnowledgeDocument.source_identifier == source_identifier,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return self.session.scalar(statement)
+
     def get_all(self, *, limit: int = 100, offset: int = 0) -> list[KnowledgeDocument]:
         """Return documents in primary-key order with limit/offset pagination."""
         statement = (

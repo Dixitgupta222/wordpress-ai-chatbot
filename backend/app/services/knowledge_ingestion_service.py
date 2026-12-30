@@ -15,6 +15,7 @@ from app.services.text_chunking_service import chunk_text
 _SOURCE_TYPES = frozenset(
     {"wordpress_page", "wordpress_post", "faq", "business_info"}
 )
+_DOCUMENT_IDENTITY_CONSTRAINT = "uq_knowledge_documents_source_identity"
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,20 @@ class DocumentContentChangedError(Exception):
     Updating existing knowledge documents is intentionally outside this
     ingestion workflow. The caller can handle this state explicitly.
     """
+
+
+def _is_document_identity_conflict(error: IntegrityError) -> bool:
+    """Return whether PostgreSQL reports the source identity unique constraint."""
+    original_error = error.orig
+    sqlstate = getattr(original_error, "sqlstate", None) or getattr(
+        original_error, "pgcode", None
+    )
+    diagnostics = getattr(original_error, "diag", None)
+    constraint_name = getattr(diagnostics, "constraint_name", None)
+    return (
+        sqlstate == "23505"
+        and constraint_name == _DOCUMENT_IDENTITY_CONSTRAINT
+    )
 
 
 def _result_for_existing(
@@ -143,7 +158,10 @@ def ingest_document(
                 status="created",
             )
         return result
-    except IntegrityError:
+    except IntegrityError as error:
+        if not _is_document_identity_conflict(error):
+            raise
+
         # A concurrent insert can win after the in-transaction identity check.
         # The failed write transaction has rolled back before this recheck.
         with session.begin():

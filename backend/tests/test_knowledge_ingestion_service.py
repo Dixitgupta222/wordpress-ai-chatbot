@@ -5,13 +5,22 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.services.knowledge_ingestion_service import (
     DocumentContentChangedError,
     IngestionResult,
     ingest_document,
 )
+
+
+def make_integrity_error(constraint_name: str, sqlstate: str = "23505") -> IntegrityError:
+    """Create an IntegrityError with PostgreSQL-style diagnostic metadata."""
+    original_error = SimpleNamespace(
+        sqlstate=sqlstate,
+        diag=SimpleNamespace(constraint_name=constraint_name),
+    )
+    return IntegrityError("test insert", {}, original_error)
 
 
 class RecordingTransaction:
@@ -183,6 +192,61 @@ class KnowledgeIngestionServiceTests(unittest.TestCase):
         self.chunk_repository.create.assert_not_called()
         self.assertEqual(self.document_repository.get_by_source.call_count, 2)
         self.assertEqual(len(self.transactions), 2)
+
+    def test_identity_unique_violation_with_same_content_returns_unchanged(self) -> None:
+        content_hash = hashlib.sha256(b"fresh content").hexdigest()
+        self.document_repository.create.side_effect = make_integrity_error(
+            "uq_knowledge_documents_source_identity"
+        )
+        self.document_repository.get_by_source.side_effect = [
+            None,
+            None,
+            SimpleNamespace(id=63, content_hash=content_hash),
+        ]
+
+        result = self._ingest()
+
+        self.assertEqual(result, IngestionResult(63, 0, "unchanged"))
+        self.assertEqual(self.document_repository.get_by_source.call_count, 3)
+        self.assertTrue(self.transactions[1].rolled_back)
+
+    def test_identity_unique_violation_with_changed_content_raises(self) -> None:
+        self.document_repository.create.side_effect = make_integrity_error(
+            "uq_knowledge_documents_source_identity"
+        )
+        self.document_repository.get_by_source.side_effect = [
+            None,
+            None,
+            SimpleNamespace(id=64, content_hash="different-hash"),
+        ]
+
+        with self.assertRaisesRegex(DocumentContentChangedError, "different content"):
+            self._ingest()
+
+        self.assertEqual(self.document_repository.get_by_source.call_count, 3)
+        self.assertTrue(self.transactions[1].rolled_back)
+
+    def test_unrelated_integrity_error_is_reraised_without_recheck(self) -> None:
+        error = make_integrity_error("uq_another_constraint")
+        self.document_repository.create.side_effect = error
+
+        with self.assertRaises(IntegrityError) as raised:
+            self._ingest()
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.document_repository.get_by_source.call_count, 2)
+        self.assertTrue(self.transactions[1].rolled_back)
+
+    def test_identity_conflict_without_matching_document_reraises_original_error(self) -> None:
+        error = make_integrity_error("uq_knowledge_documents_source_identity")
+        self.document_repository.create.side_effect = error
+        self.document_repository.get_by_source.side_effect = [None, None, None]
+
+        with self.assertRaises(IntegrityError) as raised:
+            self._ingest()
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.document_repository.get_by_source.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from app.core.database import get_db
 from app.schemas.knowledge import (
     KnowledgeDocumentCreateRequest,
     KnowledgeDocumentCreateResponse,
+    KnowledgeDocumentDeleteResponse,
     KnowledgeDocumentUpdateRequest,
     KnowledgeDocumentUpdateResponse,
 )
@@ -23,6 +24,11 @@ from app.services.knowledge_update_service import (
     DocumentUpdateResult,
     KnowledgeDocumentNotFoundError,
     update_document,
+)
+from app.services.knowledge_deletion_service import (
+    DocumentDeletionResult,
+    KnowledgeDocumentDeletionNotFoundError,
+    delete_document,
 )
 from app.repositories import KnowledgeDocumentRepository
 
@@ -140,5 +146,37 @@ def update_knowledge_document(
     return KnowledgeDocumentUpdateResponse(
         document_id=result.document_id,
         chunks_created=result.chunks_created,
+        status=result.status,
+    )
+
+
+@router.delete(
+    "/documents/{document_id}",
+    response_model=KnowledgeDocumentDeleteResponse,
+    description=(
+        "Deletes a knowledge document through the deletion service. "
+        "Authentication is not implemented; this endpoint is not production-ready "
+        "until authentication is added."
+    ),
+)
+def delete_knowledge_document(
+    document_id: Annotated[int, Path(gt=0)],
+    session: Session = Depends(get_db),
+) -> KnowledgeDocumentDeleteResponse:
+    """Delete a knowledge document using the existing deletion service."""
+    try:
+        result: DocumentDeletionResult = delete_document(session, document_id)
+    except KnowledgeDocumentDeletionNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="The knowledge database is temporarily unavailable.",
+        ) from None
+
+    return KnowledgeDocumentDeleteResponse(
+        document_id=result.document_id,
         status=result.status,
     )

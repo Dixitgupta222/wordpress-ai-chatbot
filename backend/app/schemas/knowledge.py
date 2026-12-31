@@ -67,3 +67,10 @@ class KnowledgeDocumentUpdateResponse(BaseModel):
     document_id: int
     chunks_created: int
     status: Literal["updated", "unchanged"]
+
+
+class KnowledgeDocumentDeleteResponse(BaseModel):
+    """Response summary for a deleted knowledge document."""
+
+    document_id: int
+    status: Literal["deleted"]

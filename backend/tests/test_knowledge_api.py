@@ -23,6 +23,10 @@ from app.services.knowledge_update_service import (
     DocumentUpdateResult,
     KnowledgeDocumentNotFoundError,
 )
+from app.services.knowledge_deletion_service import (
+    DocumentDeletionResult,
+    KnowledgeDocumentDeletionNotFoundError,
+)
 
 
 def asgi_request(
@@ -96,6 +100,10 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
         self.update_patcher = patch("app.routes.knowledge.update_document")
         self.update_document = self.update_patcher.start()
         self.addCleanup(self.update_patcher.stop)
+
+        self.delete_patcher = patch("app.routes.knowledge.delete_document")
+        self.delete_document = self.delete_patcher.start()
+        self.addCleanup(self.delete_patcher.stop)
 
     @staticmethod
     def valid_request() -> dict[str, str]:
@@ -375,6 +383,49 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
 
         self.assertEqual(status, 503)
         self.assertNotIn("private database detail", body["detail"])
+
+    def test_successful_deletion_returns_200_and_document_id(self) -> None:
+        self.delete_document.return_value = DocumentDeletionResult(101, "deleted")
+
+        status, body = asgi_request(
+            self.application, "DELETE", "/knowledge/documents/101"
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"document_id": 101, "status": "deleted"})
+        self.delete_document.assert_called_once_with(self.session, 101)
+
+    def test_missing_document_deletion_returns_404(self) -> None:
+        self.delete_document.side_effect = KnowledgeDocumentDeletionNotFoundError(
+            "Knowledge document with ID 101 does not exist."
+        )
+
+        status, body = asgi_request(
+            self.application, "DELETE", "/knowledge/documents/101"
+        )
+
+        self.assertEqual(status, 404)
+        self.assertIn("does not exist", body["detail"])
+        self.delete_document.assert_called_once_with(self.session, 101)
+
+    def test_invalid_document_id_returns_422_without_service_call(self) -> None:
+        status, _ = asgi_request(
+            self.application, "DELETE", "/knowledge/documents/0"
+        )
+
+        self.assertEqual(status, 422)
+        self.delete_document.assert_not_called()
+
+    def test_database_deletion_error_returns_503_without_internal_detail(self) -> None:
+        self.delete_document.side_effect = SQLAlchemyError("private database detail")
+
+        status, body = asgi_request(
+            self.application, "DELETE", "/knowledge/documents/101"
+        )
+
+        self.assertEqual(status, 503)
+        self.assertNotIn("private database detail", body["detail"])
+        self.delete_document.assert_called_once_with(self.session, 101)
 
 
 if __name__ == "__main__":

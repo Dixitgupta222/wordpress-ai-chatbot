@@ -3,6 +3,8 @@
 import asyncio
 import json
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -15,6 +17,11 @@ from app.services.embedding_service import OllamaEmbeddingError
 from app.services.knowledge_ingestion_service import (
     DocumentContentChangedError,
     IngestionResult,
+)
+from app.services.knowledge_update_service import (
+    ConcurrentKnowledgeDocumentUpdateError,
+    DocumentUpdateResult,
+    KnowledgeDocumentNotFoundError,
 )
 
 
@@ -73,7 +80,8 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.application = FastAPI()
         self.application.include_router(router)
-        self.session = object()
+        self.session = Mock()
+        self.session.begin.return_value = nullcontext()
 
         def override_get_db():
             yield self.session
@@ -85,6 +93,10 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
         self.ingest_document = self.ingest_patcher.start()
         self.addCleanup(self.ingest_patcher.stop)
 
+        self.update_patcher = patch("app.routes.knowledge.update_document")
+        self.update_document = self.update_patcher.start()
+        self.addCleanup(self.update_patcher.stop)
+
     @staticmethod
     def valid_request() -> dict[str, str]:
         return {
@@ -94,6 +106,23 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
             "content": "Shipping takes three business days.",
             "source_url": "https://example.test/shipping",
         }
+
+    @staticmethod
+    def valid_update_request() -> dict[str, str]:
+        return {
+            "source_type": "faq",
+            "source_identifier": "faq-shipping",
+            "title": "Updated shipping information",
+            "content": "Updated shipping takes two business days.",
+            "source_url": "https://example.test/shipping-updated",
+        }
+
+    def prepare_document_lookup(self, document: object | None):
+        repository_patcher = patch("app.routes.knowledge.KnowledgeDocumentRepository")
+        repository_class = repository_patcher.start()
+        self.addCleanup(repository_patcher.stop)
+        repository_class.return_value.get_by_id.return_value = document
+        return repository_class
 
     def test_successful_document_creation_returns_201(self) -> None:
         self.ingest_document.return_value = IngestionResult(71, 2, "created")
@@ -186,6 +215,166 @@ class KnowledgeDocumentApiTests(unittest.TestCase):
 
         self.assertEqual(status, 422)
         self.assertEqual(body["detail"], "Invalid content.")
+
+    def test_successful_update_returns_200(self) -> None:
+        repository_class = self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.return_value = DocumentUpdateResult(101, 3, "updated")
+
+        status, body = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body,
+            {"document_id": 101, "chunks_created": 3, "status": "updated"},
+        )
+        repository_class.return_value.get_by_id.assert_called_once_with(101)
+        self.update_document.assert_called_once_with(
+            self.session,
+            source_type="faq",
+            source_identifier="faq-shipping",
+            title="Updated shipping information",
+            content="Updated shipping takes two business days.",
+            source_url="https://example.test/shipping-updated",
+        )
+
+    def test_unchanged_update_returns_200(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.return_value = DocumentUpdateResult(101, 0, "unchanged")
+
+        status, body = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "unchanged")
+
+    def test_missing_document_id_returns_404(self) -> None:
+        repository_class = self.prepare_document_lookup(None)
+
+        status, _ = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 404)
+        self.update_document.assert_not_called()
+        repository_class.return_value.get_by_id.assert_called_once_with(101)
+
+    def test_source_identity_mismatch_returns_409(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="wordpress_post", source_identifier="post-1")
+        )
+
+        status, _ = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 409)
+        self.update_document.assert_not_called()
+
+    def test_invalid_update_request_returns_422(self) -> None:
+        invalid_body = {**self.valid_update_request(), "content": "  "}
+
+        status, _ = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            invalid_body,
+        )
+        invalid_path_status, _ = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/0",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 422)
+        self.assertEqual(invalid_path_status, 422)
+        self.update_document.assert_not_called()
+
+    def test_concurrent_update_returns_409(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.side_effect = ConcurrentKnowledgeDocumentUpdateError(
+            "The document changed concurrently."
+        )
+
+        status, body = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 409)
+        self.assertEqual(body["detail"], "The document changed concurrently.")
+
+    def test_update_service_not_found_returns_404(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.side_effect = KnowledgeDocumentNotFoundError(
+            "Document was removed before update."
+        )
+
+        status, _ = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 404)
+
+    def test_update_embedding_failure_returns_503(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.side_effect = OllamaEmbeddingError("private detail")
+
+        status, body = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 503)
+        self.assertNotIn("private detail", body["detail"])
+
+    def test_update_database_failure_returns_503(self) -> None:
+        self.prepare_document_lookup(
+            SimpleNamespace(id=101, source_type="faq", source_identifier="faq-shipping")
+        )
+        self.update_document.side_effect = SQLAlchemyError("private database detail")
+
+        status, body = asgi_request(
+            self.application,
+            "PUT",
+            "/knowledge/documents/101",
+            self.valid_update_request(),
+        )
+
+        self.assertEqual(status, 503)
+        self.assertNotIn("private database detail", body["detail"])
 
 
 if __name__ == "__main__":

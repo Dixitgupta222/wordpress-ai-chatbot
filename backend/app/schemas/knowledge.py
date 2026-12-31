@@ -39,3 +39,31 @@ class KnowledgeDocumentCreateResponse(BaseModel):
     document_id: int
     chunks_created: int
     status: Literal["created", "unchanged"]
+
+
+class KnowledgeDocumentUpdateRequest(BaseModel):
+    """Request body for replacing a knowledge document's content."""
+
+    source_type: KnowledgeSourceType
+    source_identifier: str = Field(min_length=1, max_length=255)
+    title: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1)
+    source_url: str | None = Field(default=None, min_length=1)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("source_identifier", "title", "content", "source_url")
+    @classmethod
+    def string_fields_must_not_be_whitespace_only(cls, value: str | None) -> str | None:
+        """Reject empty strings that pass minimum-length validation."""
+        if value is not None and not value.strip():
+            raise ValueError("Value must not be empty or whitespace only.")
+        return value
+
+
+class KnowledgeDocumentUpdateResponse(BaseModel):
+    """Response summary for an update attempt."""
+
+    document_id: int
+    chunks_created: int
+    status: Literal["updated", "unchanged"]
